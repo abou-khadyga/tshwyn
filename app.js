@@ -207,7 +207,7 @@ function logout() {
 
 /* ---------- الدخول ---------- */
 function screenLogin() {
-  return '<div class="topbar"><div><h1>برنامج إدارة تشوين مواد البناء</h1>' +
+  return '<div class="topbar"><div><h1>إدارة التشوين</h1>' +
     '<div class="sub">تسجيل الدخول</div></div></div>' +
     '<div class="card"><label>كود المستخدم</label>' +
     '<input id="lg-code" value="U-0001" autocomplete="username">' +
