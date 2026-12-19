@@ -158,7 +158,8 @@ var TITLES = {
   payment: 'سداد لمورد', expense: 'مصروف جديد', stock: 'المخزون', items: 'الأصناف',
   customers: 'العملاء', customer: 'كشف حساب عميل', suppliers: 'الموردون',
   supplier: 'كشف حساب مورد', cash: 'الخزينة والبنوك', reports: 'التقارير',
-  settings: 'الإعدادات', invoice: 'فاتورة', stockmove: 'حركة مخزنية'
+  settings: 'الإعدادات', invoice: 'فاتورة', stockmove: 'حركة مخزنية',
+  cashier: 'الكاشير', retail: 'بيع قطاعي بالكيلو'
 };
 
 function tabbar() {
@@ -250,7 +251,9 @@ function can(p) {
 function screenHome() {
   var d = S.d.dashboard || {};
   var h = '<div class="grid">';
-  h += tile('sale', 'sale', 'بيع جديد', true);
+  h += tile('cashier', 'sale', 'الكاشير', true);
+  h += tile('retail', 'items', 'بيع قطاعي (كيلو)');
+  h += tile('sale', 'sale', 'بيع جديد');
   h += tile('purchase', 'purchase', 'شراء جديد');
   h += tile('receipt', 'receipt', 'تحصيل من عميل');
   h += tile('payment', 'payment', 'سداد لمورد');
@@ -384,6 +387,17 @@ function suggestPrice(item, unit) {
   var f = unitFactor(item, unit) || 1;
   var fee = loaderFee(unit);
   return { value: q4(f * cost + fee), meters: q4(f), cost: cost, fee: fee };
+}
+/* سعر الكيلو من سعر الشيكارة، وأي وحدة = سعر الكيلو × معاملها */
+function kgPrice(item) {
+  var sack = sackUnit(item), bp = num(item['سعر البيع الافتراضي']);
+  return (sack && bp > 0) ? bp / (num(sack['المعامل']) || 1) : 0;
+}
+function unitPriceSuggestion(item, unit) {
+  var kg = kgPrice(item);
+  if (kg > 0) return q4(kg * (unitFactor(item, unit) || 1));
+  var s = suggestPrice(item, unit);
+  return s ? s.value : 0;
 }
 /* عرض الرصيد: أسمنت «طن وشيكارة وكجم» — رمل «نقلة ومتر» — غير ذلك بالوحدة الأساسية */
 function stockText(item, qty) {
@@ -1579,13 +1593,136 @@ function installBackup() {
   }).catch(function (e) { toast(e.message, true); });
 }
 
+/* ---------- الكاشير والبيع القطاعي ---------- */
+var Quick = { code: '', mode: '', unit: '', qty: 0, price: 0 };
+
+function bigTile(code, label, sub, mode) {
+  return '<div class="tile" style="padding:22px 10px;min-height:104px;font-size:19px" ' +
+    'onclick="openQuick(\'' + esc(code) + '\',\'' + mode + '\')">' +
+    '<span class="ico">' + ico('stock', 30) + '</span><span>' + esc(label) + '</span>' +
+    '<span class="small">' + esc(sub || '') + '</span></div>';
+}
+
+function screenCashier() {
+  return '<div class="card"><h2>الكاشير — بيع سريع</h2>' +
+    '<div class="grid">' +
+    bigTile('SAND', 'رملة', 'متر / جرار / عزاقة / كاريتة', 'cash') +
+    bigTile('ZALAT', 'زلط', 'متر / جرار / عزاقة / كاريتة', 'cash') +
+    bigTile('CEM', 'أسمنت', 'شيكارة / طن', 'cash') +
+    '</div><div class="hint">دوس على الصنف، حدد الكمية، وخلّص البيع في خطوتين. البيع نقدي على طول.</div></div>';
+}
+
+function screenRetail() {
+  return '<div class="card"><h2>بيع قطاعي بالكيلو</h2>' +
+    '<div class="grid">' +
+    bigTile('CEM', 'أسمنت', 'بالكيلو', 'retail') +
+    bigTile('WCEM', 'أسمنت أبيض', 'بالكيلو', 'retail') +
+    bigTile('GYPS', 'جبس', 'بالكيلو', 'retail') +
+    '</div><div class="hint">الكمية بالكيلو والسعر للكيلو — تعدّله قبل الحفظ.</div></div>';
+}
+
+function openQuick(code, mode) {
+  var item = findItem(code);
+  if (!item) return toast('الصنف غير موجود في المخزون', true);
+  Quick = { code: code, mode: mode, qty: 0, price: 0,
+    unit: mode === 'retail' ? 'كجم' : defaultUnit(item, 'sale') };
+  Quick.price = unitPriceSuggestion(item, Quick.unit);
+  var h = '<h2>' + esc(item['الاسم']) + (mode === 'retail' ? ' — بالكيلو' : '') + '</h2>';
+  if (mode !== 'retail') {
+    h += '<label>الوحدة</label><div class="row3" id="qk-units">' + (item['الوحدات'] || []).map(function (u) {
+      return '<button class="btn secondary" id="qk-u-' + esc(u['الوحدة']) + '" onclick="quickUnit(\'' + esc(u['الوحدة']) + '\')">' + esc(u['الوحدة']) + '</button>';
+    }).join('') + '</div>';
+  }
+  h += '<label>الكمية</label><input id="qk-qty" type="number" inputmode="decimal" step="any" value="" oninput="quickCalc()">' +
+    '<div class="row3">' + [1, 5, 10, 25].map(function (n) {
+      return '<button class="btn ghost" onclick="quickAdd(' + n + ')">+' + n + '</button>';
+    }).join('') + '</div>' +
+    '<label>' + (mode === 'retail' ? 'سعر الكيلو' : 'السعر للوحدة') + '</label><input id="qk-price" type="number" inputmode="decimal" step="any" value="' +
+    (Quick.price || '') + '" oninput="quickCalc()">' +
+    '<div class="hint" id="qk-hint"></div>' +
+    '<div class="total-box"><div class="r big"><span>الإجمالي</span><span class="num" id="qk-total">0</span></div></div>' +
+    '<button class="btn" id="qk-save" onclick="quickSave()">تم البيع</button>' +
+    '<button class="btn ghost" onclick="closeModal()">إلغاء</button>';
+  openModal(h);
+  if (mode !== 'retail') quickUnit(Quick.unit); else quickCalc();
+}
+
+function quickUnit(u) {
+  var item = findItem(Quick.code);
+  if (!item) return;
+  Quick.unit = u;
+  var el = document.getElementById('qk-price');
+  var pr = unitPriceSuggestion(item, u);
+  if (el) el.value = pr || '';
+  var us = item['الوحدات'] || [];
+  for (var i = 0; i < us.length; i++) {
+    var b = document.getElementById('qk-u-' + us[i]['الوحدة']);
+    if (b) b.className = us[i]['الوحدة'] === u ? 'btn' : 'btn secondary';
+  }
+  quickCalc();
+}
+function quickAdd(n) {
+  var el = document.getElementById('qk-qty');
+  if (!el) return;
+  el.value = String(q4(num(el.value) + n));
+  quickCalc();
+}
+function quickCalc() {
+  var item = findItem(Quick.code);
+  if (!item) return;
+  var q = document.getElementById('qk-qty'), p = document.getElementById('qk-price');
+  Quick.qty = q ? num(q.value) : 0;
+  Quick.price = p ? num(p.value) : 0;
+  var f = unitFactor(item, Quick.unit) || 1;
+  var base = q4(Quick.qty * f);
+  var sug = unitPriceSuggestion(item, Quick.unit);
+  var hint = Quick.qty > 0 ? 'تعادل ' + stockText(item, base) : '';
+  if (sug) hint += (hint ? ' — ' : '') + 'السعر المقترح ' + fmt(sug) + ' / ' + Quick.unit;
+  var hb = document.getElementById('qk-hint');
+  if (hb) hb.textContent = hint;
+  var t = document.getElementById('qk-total');
+  if (t) t.textContent = money(q4(Quick.qty * Quick.price));
+}
+
+function quickSave() {
+  var item = findItem(Quick.code);
+  if (!item) return;
+  if (!(Quick.qty > 0)) return toast('أدخل الكمية', true);
+  if (!(Quick.price > 0)) return toast('أدخل السعر', true);
+  var btn = document.getElementById('qk-save');
+  if (btn) { btn.disabled = true; btn.textContent = 'جارٍ الحفظ…'; }
+  var total = q4(Quick.qty * Quick.price);
+  var st = S.d.settings || {};
+  var M = S.d.transportModes || {};
+  var payload = {
+    date: new Date().toISOString().slice(0, 10),
+    customer: '',
+    lines: [{ itemCode: Quick.code, qty: Quick.qty, unit: Quick.unit, unitPrice: Quick.price,
+      location: item['الموقع الافتراضي'] || (S.d.locations && S.d.locations[0] ? S.d.locations[0]['كود الموقع'] : '') }],
+    discount: 0,
+    transport: { mode: M.FREE || 'بدون نقل', charge: 0, cost: 0, carrier: '', vehicle: '' },
+    paid: total, payMethod: 'نقدي',
+    account: st['حساب الخزينة الافتراضي'] || 'الخزينة',
+    notes: Quick.mode === 'retail' ? 'بيع قطاعي بالكيلو' : 'كاشير',
+    clientKey: uuid()
+  };
+  call('sales.create', payload).then(function (res) {
+    closeModal();
+    toast('تم البيع ' + fmt(total) + ' — ' + res.invoice['رقم الفاتورة']);
+    return loadAll();
+  }).catch(function (e) {
+    if (btn) { btn.disabled = false; btn.textContent = 'تم البيع'; }
+    toast(e.message, true);
+  });
+}
+
 /* ---------- خريطة الشاشات والبدء ---------- */
 var SCREENS = {
   home: screenHome, sale: screenSale, purchase: screenPurchase, receipt: screenReceipt,
   payment: screenPayment, expense: screenExpense, stock: screenStock, items: screenItems,
   customers: screenCustomers, customer: screenCustomer, suppliers: screenSuppliers,
   supplier: screenSupplier, cash: screenCash, reports: screenReports, settings: screenSettings,
-  invoice: screenInvoice
+  invoice: screenInvoice, cashier: screenCashier, retail: screenRetail
 };
 
 (function init() {
