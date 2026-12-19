@@ -3,7 +3,7 @@
  * ============================================================ */
 
 var S = { token: '', user: null, perms: [], d: {}, screen: 'home', params: {}, loaded: false };
-var Sale = { lines: [], transportMode: 'بدون نقل', charge: '', cost: '', carrier: '' };
+var Sale = { lines: [], transportMode: 'بدون نقل', charge: '', cost: '', carrier: '', vehicle: '' };
 var Purchase = { lines: [], transportCost: '', transportBearer: 'التشوين' };
 var Busy = false;
 
@@ -364,20 +364,60 @@ function sackUnit(item) {
   for (var i = 0; i < us.length; i++) if (String(us[i]['الوحدة']).indexOf('شيكارة') >= 0) return us[i];
   return null;
 }
-/* «3 شيكارة و10 كجم = 160 كجم» */
+function unitNamed(item, name) {
+  var us = item['الوحدات'] || [];
+  for (var i = 0; i < us.length; i++) if (String(us[i]['الوحدة']) === name) return us[i];
+  return null;
+}
+/* أجرة اللودر حسب الوحدة (من الإعدادات) */
+function loaderFee(unitName) {
+  var st = S.d.settings || {};
+  var key = unitName === 'كاريتة' ? 'أجرة اللودر - كاريتة'
+    : (unitName === 'عزاقة' || unitName === 'جرار صغير') ? 'أجرة اللودر - جرار صغير'
+    : unitName === 'جرار' ? 'أجرة اللودر - جرار كبير' : '';
+  return key ? num(st[key]) : 0;
+}
+/* سعر مقترح = أمتار الوحدة × تكلفة المتر + أجرة اللودر */
+function suggestPrice(item, unit) {
+  var cost = num(item['متوسط التكلفة']);
+  if (!(cost > 0)) return null;
+  var f = unitFactor(item, unit) || 1;
+  var fee = loaderFee(unit);
+  return { value: q4(f * cost + fee), meters: q4(f), cost: cost, fee: fee };
+}
+/* عرض الرصيد: أسمنت «طن وشيكارة وكجم» — رمل «نقلة ومتر» — غير ذلك بالوحدة الأساسية */
 function stockText(item, qty) {
   var base = item['وحدة المخزون'];
-  var s = sackUnit(item);
-  var v = num(qty);
-  if (!s) return fmt(v) + ' ' + base;
-  var f = num(s['المعامل']) || 1;
-  var a = Math.abs(v), whole = Math.floor(a / f + 1e-9), rem = q4(a - whole * f);
-  var out = [];
-  if (whole > 0) out.push(fmt(whole) + ' ' + s['الوحدة']);
-  if (rem > 0.0001) out.push(fmt(rem) + ' ' + base);
-  if (!out.length) out.push('0 ' + s['الوحدة']);
-  return (v < 0 ? '-' : '') + out.join(' و') + ' = ' + fmt(a) + ' ' + base;
+  var v = num(qty), a = Math.abs(v), sign = v < 0 ? '-' : '';
+  var parts = [];
+  var ton = unitNamed(item, 'طن'), sack = sackUnit(item);
+  if (ton && sack) {
+    var tf = num(ton['المعامل']) || 1, sf = num(sack['المعامل']) || 1;
+    var t = Math.floor(a / tf + 1e-9), rest = q4(a - t * tf);
+    var b = Math.floor(rest / sf + 1e-9); rest = q4(rest - b * sf);
+    if (t > 0) parts.push(fmt(t) + ' طن');
+    if (b > 0) parts.push(fmt(b) + ' ' + sack['الوحدة']);
+    if (rest > 0.0001 || !parts.length) parts.push(fmt(rest) + ' ' + base);
+    return sign + parts.join(' و ') + ' = ' + fmt(a) + ' ' + base;
+  }
+  var load = unitNamed(item, 'نقلة');
+  if (load && (num(load['المعامل']) || 1) > 1) {
+    var lf = num(load['المعامل']) || 1;
+    var n = Math.floor(a / lf + 1e-9), r = q4(a - n * lf);
+    if (n > 0) parts.push(fmt(n) + ' نقلة');
+    if (r > 0.0001 || !n) parts.push(fmt(r) + ' ' + base);
+    return sign + parts.join(' و ') + ' = ' + fmt(a) + ' ' + base;
+  }
+  if (!sack) return fmt(v) + ' ' + base;
+  var f = num(sack['المعامل']) || 1;
+  var whole = Math.floor(a / f + 1e-9), rem = q4(a - whole * f);
+  if (whole > 0) parts.push(fmt(whole) + ' ' + sack['الوحدة']);
+  if (rem > 0.0001) parts.push(fmt(rem) + ' ' + base);
+  if (!parts.length) parts.push('0 ' + sack['الوحدة']);
+  return sign + parts.join(' و ') + ' = ' + fmt(a) + ' ' + base;
 }
+/* طرق النقل في البيع (تسجيل فقط — الحساب بالمتر) */
+var VEHICLES = ['عزاقة', 'كاريتة', 'جرار كبير', 'العميل ينقل بنفسه'];
 function uuid() { return 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
 
 function screenSale() {
@@ -431,6 +471,11 @@ function screenSale() {
     '</div>';
 
   h += '<div class="card"><h2>٤. النقل (منفصل عن سعر المواد)</h2>' +
+    '<label>طريقة النقل</label><select id="sl-vehicle" onchange="saleVehicleChange()">' +
+    VEHICLES.map(function (v) {
+      return '<option value="' + esc(v) + '"' + (Sale.vehicle === v ? ' selected' : '') + '>' + esc(v) + '</option>';
+    }).join('') + '</select>' +
+    '<div class="hint" id="sl-vhint"></div>' +
     '<label>جهة تحمل النقل</label><select id="sl-tmode" onchange="saleTransportChange()">' +
     Object.keys(S.d.transportModes || {}).map(function (k) {
       var v = S.d.transportModes[k];
@@ -447,7 +492,7 @@ function screenSale() {
     '<button class="btn" id="sl-save" onclick="saleSave()">حفظ الفاتورة</button>' +
     '<button class="btn ghost" onclick="saleReset()">فاتورة جديدة</button>';
 
-  setTimeout(function () { saleItemChange(); saleTransportChange(); }, 0);
+  setTimeout(function () { saleItemChange(); saleTransportChange(); saleVehicleChange(); }, 0);
   return h;
 }
 
@@ -467,7 +512,8 @@ function saleItemChange() {
   }).join('');
   var du = defaultUnit(item, 'sale');
   sel.value = du;
-  document.getElementById('sl-price').value = num(item['سعر البيع الافتراضي']) || '';
+  var sug = suggestPrice(item, du);
+  document.getElementById('sl-price').value = sug ? sug.value : (num(item['سعر البيع الافتراضي']) || '');
   if (item['الموقع الافتراضي']) document.getElementById('sl-loc').value = item['الموقع الافتراضي'];
   saleQtyChange();
 }
@@ -479,8 +525,15 @@ function saleQtyChange() {
   var qty = num(document.getElementById('sl-qty').value);
   var f = unitFactor(item, unit);
   var base = q4(qty * f);
-  document.getElementById('sl-conv').textContent = qty && f !== 1 ?
-    'الكمية تعادل ' + stockText(item, base) : '';
+  var sug = suggestPrice(item, unit);
+  var priceEl = document.getElementById('sl-price');
+  if (sug && priceEl) priceEl.value = sug.value;
+  var msg = qty && f !== 1 ? 'الكمية تعادل ' + stockText(item, base) : '';
+  if (sug) {
+    msg += (msg ? ' — ' : '') + 'السعر: ' + fmt(sug.meters) + ' م × ' + fmt(sug.cost) +
+      (sug.fee ? ' + لودر ' + fmt(sug.fee) : '') + ' = ' + fmt(sug.value);
+  }
+  document.getElementById('sl-conv').textContent = msg;
   var loc = document.getElementById('sl-loc').value;
   var bal = 0;
   var arr = item['الأرصدة'] || [];
@@ -533,6 +586,27 @@ function saleTransportChange() {
   box.innerHTML = h;
 }
 
+/* «طريقة النقل»: تسجيل فقط — الحساب على المتر، ويوضح كم وحدة نقل تعادلها الكمية */
+var VEHICLE_UNIT = { 'جرار كبير': 'جرار', 'عزاقة': 'عزاقة', 'كاريتة': 'كاريتة' };
+function saleVehicleChange() {
+  var el = document.getElementById('sl-vehicle');
+  if (!el) return;
+  Sale.vehicle = el.value;
+  var box = document.getElementById('sl-vhint');
+  if (!box) return;
+  var u = VEHICLE_UNIT[Sale.vehicle];
+  if (!u) { box.textContent = 'العميل ينقل بنفسه — الحساب بالمتر.'; return; }
+  var out = [];
+  for (var i = 0; i < Sale.lines.length; i++) {
+    var l = Sale.lines[i], item = findItem(l.itemCode);
+    if (!item) continue;
+    var f = unitFactor(item, u);
+    if (!(f > 1)) continue;
+    out.push(fmt(l.qtyBase) + ' ' + item['وحدة المخزون'] + ' = ' + fmt(q4(l.qtyBase / f)) + ' ' + Sale.vehicle);
+  }
+  box.textContent = out.length ? out.join(' — ') : 'الحساب بالمتر، والتحويل يظهر بعد إضافة بند.';
+}
+
 function saleRecalc() {
   var discEl = document.getElementById('sl-discount');
   var paidEl = document.getElementById('sl-paid');
@@ -548,7 +622,7 @@ function saleRecalc() {
 }
 
 function saleReset() {
-  Sale = { lines: [], transportMode: 'بدون نقل', charge: '', cost: '', carrier: '', clientKey: uuid() };
+  Sale = { lines: [], transportMode: 'بدون نقل', charge: '', cost: '', carrier: '', vehicle: '', clientKey: uuid() };
   render();
 }
 
@@ -569,7 +643,8 @@ function saleSave() {
       mode: document.getElementById('sl-tmode').value,
       charge: num(document.getElementById('sl-charge') ? document.getElementById('sl-charge').value : 0),
       cost: num(document.getElementById('sl-cost') ? document.getElementById('sl-cost').value : 0),
-      carrier: document.getElementById('sl-carrier') ? document.getElementById('sl-carrier').value : ''
+      carrier: document.getElementById('sl-carrier') ? document.getElementById('sl-carrier').value : '',
+      vehicle: Sale.vehicle || ''
     },
     paid: num(document.getElementById('sl-paid').value),
     payMethod: document.getElementById('sl-method').value,
@@ -603,6 +678,13 @@ function screenPurchase() {
     '<div class="row3"><div><label>وحدة الشراء</label><select id="pu-unit"></select></div>' +
     '<div><label>الكمية</label><input id="pu-qty" type="number" inputmode="decimal" step="any"></div>' +
     '<div><label>سعر الوحدة</label><input id="pu-price" type="number" inputmode="decimal" step="any"></div></div>' +
+    '<div class="hint">استلام نقلة؟ سجّل عدد العربيات والنظام يحسب المتر.</div>' +
+    '<div class="row3"><div><label>جرار</label><input id="pu-v-jarrar" type="number" inputmode="decimal" step="any" oninput="purchaseLoadCalc()"></div>' +
+    '<div><label>عزاقة</label><input id="pu-v-azzaqa" type="number" inputmode="decimal" step="any" oninput="purchaseLoadCalc()"></div>' +
+    '<div><label>كاريتة</label><input id="pu-v-kareta" type="number" inputmode="decimal" step="any" oninput="purchaseLoadCalc()"></div></div>' +
+    '<div class="row2"><div><label>سعر النقلة (إجمالي)</label><input id="pu-loadprice" type="number" inputmode="decimal" step="any" oninput="purchaseLoadCalc()"></div>' +
+    '<div><label>تكلفة المتر</label><input id="pu-metercost" readonly></div></div>' +
+    '<div class="hint" id="pu-load-hint"></div>' +
     '<div class="row2"><div><label>الموقع</label><select id="pu-loc">' +
     locs.map(function (l) { return '<option value="' + esc(l['كود الموقع']) + '">' + esc(l['الاسم']) + '</option>'; }).join('') +
     '</select></div><div><label>الرصيد الحالي</label><input id="pu-avail" readonly></div></div>' +
@@ -661,6 +743,41 @@ function purchaseItemChange() {
   var bal = 0, arr = item['الأرصدة'] || [];
   for (var i = 0; i < arr.length; i++) if (arr[i].loc === loc) bal = arr[i].qty;
   document.getElementById('pu-avail').value = stockText(item, bal);
+}
+
+/* استلام نقلة: عدد العربيات × معامل الوحدة = متر */
+function purchaseLoadCalc() {
+  var item = findItem(document.getElementById('pu-item').value);
+  if (!item) return;
+  var pairs = [['pu-v-jarrar', 'جرار'], ['pu-v-azzaqa', 'عزاقة'], ['pu-v-kareta', 'كاريتة']];
+  var total = 0, parts = [];
+  for (var i = 0; i < pairs.length; i++) {
+    var el = document.getElementById(pairs[i][0]);
+    var c = el ? num(el.value) : 0;
+    if (!(c > 0)) continue;
+    var m = q4(c * unitFactor(item, pairs[i][1]));
+    total = q4(total + m);
+    parts.push(fmt(c) + ' ' + pairs[i][1] + ' = ' + fmt(m));
+  }
+  var box = document.getElementById('pu-load-hint');
+  if (!box) return;
+  if (!parts.length) { box.textContent = ''; }
+  else box.textContent = parts.join(' + ') + ' — إجمالي ' + fmt(total) + ' ' + item['وحدة المخزون'];
+  var q = document.getElementById('pu-qty'), u = document.getElementById('pu-unit');
+  if (parts.length) {
+    if (q) q.value = total;
+    if (u) u.value = item['وحدة المخزون'];
+  }
+  var lp = document.getElementById('pu-loadprice');
+  var mc = document.getElementById('pu-metercost');
+  var loadPrice = lp ? num(lp.value) : 0;
+  var meters = total > 0 ? total : num(q ? q.value : 0) * unitFactor(item, u ? u.value : item['وحدة المخزون']);
+  if (mc) mc.value = (loadPrice > 0 && meters > 0) ? fmt(q4(loadPrice / meters)) : '';
+  if (loadPrice > 0 && meters > 0) {
+    var pr = document.getElementById('pu-price');
+    if (pr) pr.value = q4(loadPrice / meters);
+    box.textContent += ' — تكلفة المتر ' + fmt(q4(loadPrice / meters));
+  }
 }
 
 function purchaseAddLine() {
@@ -894,7 +1011,7 @@ function loadMoves() {
 function openTransfer() {
   var items = S.d.items || [], locs = S.d.locations || [];
   openModal('<h2>تحويل بين المواقع</h2>' +
-    '<label>الصنف</label><select id="tr-item">' + items.map(function (i) {
+    '<label>الصنف</label><select id="tr-item" onchange="transferItemChange()">' + items.map(function (i) {
       return '<option value="' + esc(i['كود الصنف']) + '">' + esc(i['الاسم']) + '</option>';
     }).join('') + '</select>' +
     '<div class="row2"><div><label>من</label><select id="tr-from">' + locs.map(function (l) {
@@ -907,14 +1024,27 @@ function openTransfer() {
     '<label>ملاحظات</label><input id="tr-notes">' +
     '<button class="btn" onclick="saveTransfer()">تنفيذ التحويل</button>' +
     '<button class="btn ghost" onclick="closeModal()">إلغاء</button>');
+  setTimeout(transferItemChange, 0);
+}
+
+function transferItemChange() {
+  var item = findItem(document.getElementById('tr-item').value);
+  var sel = document.getElementById('tr-unit');
+  if (!item || !sel) return;
+  sel.innerHTML = (item['الوحدات'] || []).map(function (u) {
+    return '<option value="' + esc(u['الوحدة']) + '">' + esc(u['الوحدة']) + '</option>';
+  }).join('');
 }
 
 function saveTransfer() {
+  var item = findItem(document.getElementById('tr-item').value);
+  var tu = document.getElementById('tr-unit');
+  var tf = item && tu ? unitFactor(item, tu.value) : 1;
   call('stock.transfer', {
     itemCode: document.getElementById('tr-item').value,
     from: document.getElementById('tr-from').value,
     to: document.getElementById('tr-to').value,
-    qty: num(document.getElementById('tr-qty').value),
+    qty: q4(num(document.getElementById('tr-qty').value) * tf),
     notes: document.getElementById('tr-notes').value
   }).then(function (res) {
     closeModal();
@@ -929,21 +1059,44 @@ function openCount() {
     '<label>الموقع</label><select id="cn-loc">' + locs.map(function (l) {
       return '<option value="' + esc(l['كود الموقع']) + '">' + esc(l['الاسم']) + '</option>';
     }).join('') + '</select>' +
-    '<label>الصنف</label><select id="cn-item">' + items.map(function (i) {
+    '<label>الصنف</label><select id="cn-item" onchange="countItemChange()">' + items.map(function (i) {
       return '<option value="' + esc(i['كود الصنف']) + '">' + esc(i['الاسم']) + '</option>';
     }).join('') + '</select>' +
-    '<label>الرصيد الفعلي بعد العد</label><input id="cn-actual" type="number" inputmode="decimal" step="any">' +
+    '<div class="row2"><div><label>الرصيد الفعلي بعد العد</label><input id="cn-actual" type="number" inputmode="decimal" step="any" oninput="countItemChange()"></div>' +
+    '<div><label>الوحدة</label><select id="cn-unit" onchange="countItemChange()"></select></div></div>' +
+    '<div class="hint" id="cn-conv"></div>' +
     '<label>السبب</label><input id="cn-reason" value="جرد دوري">' +
     '<div class="hint">يُسجل الفرق كحركة موثقة في سجل الجرد، ولا يمكن تعديل الرصيد مباشرة.</div>' +
     '<button class="btn" onclick="saveCount()">تسجيل الجرد</button>' +
     '<button class="btn ghost" onclick="closeModal()">إلغاء</button>');
+  setTimeout(countItemChange, 0);
+}
+
+function countItemChange() {
+  var item = findItem(document.getElementById('cn-item').value);
+  var sel = document.getElementById('cn-unit');
+  if (!item || !sel) return;
+  var us = item['الوحدات'] || [];
+  var keep = sel.value;
+  sel.innerHTML = us.map(function (u) {
+    return '<option value="' + esc(u['الوحدة']) + '">' + esc(u['الوحدة']) + '</option>';
+  }).join('');
+  var du = defaultUnit(item, 'purchase');
+  sel.value = (keep && unitFactor(item, keep) !== 1) || !du ? (keep || item['وحدة المخزون']) : du;
+  var qty = num(document.getElementById('cn-actual').value);
+  var f = unitFactor(item, sel.value);
+  document.getElementById('cn-conv').textContent = qty && f !== 1 ?
+    'يعادل ' + stockText(item, q4(qty * f)) : '';
 }
 
 function saveCount() {
+  var item = findItem(document.getElementById('cn-item').value);
+  var cu = document.getElementById('cn-unit');
+  var cf = item && cu ? unitFactor(item, cu.value) : 1;
   call('stock.count', {
     location: document.getElementById('cn-loc').value,
     lines: [{ itemCode: document.getElementById('cn-item').value,
-      actualQty: num(document.getElementById('cn-actual').value) }],
+      actualQty: q4(num(document.getElementById('cn-actual').value) * cf) }],
     reason: document.getElementById('cn-reason').value
   }).then(function (res) {
     closeModal();
@@ -990,7 +1143,7 @@ function openItemForm(code) {
     (item ? num(item['سعر البيع الافتراضي']) : '') + '">' +
     '<label>الوحدات والتحويلات (كل سطر: الوحدة:المعامل)</label>' +
     '<textarea id="it-units" rows="5">' + esc(unitsText) + '</textarea>' +
-    '<div class="hint">مثال: م3:1 ثم كاريتة:1 ثم عزاقة صغيرة:2.5 ثم مقطورة كبيرة:5</div>' +
+    '<div class="hint">مثال رمل: متر:1 ثم نقلة:48 ثم جرار:4 ثم عزاقة:2 ثم كاريتة:1 — مثال أسمنت: كجم:1 ثم شيكارة:50 ثم طن:1000</div>' +
     '<button class="btn" onclick="saveItem(\'' + esc(code || '') + '\')">حفظ</button>' +
     '<button class="btn ghost" onclick="closeModal()">إلغاء</button>');
 }
@@ -1340,7 +1493,7 @@ function screenSettings() {
   var h = '<div class="card"><h2>الإعدادات</h2>';
   for (var i = 0; i < keys.length; i++) {
     var k = keys[i];
-    if (k === 'اسم التشوين' || k === 'العملة' || k.indexOf('نقل') >= 0 || k.indexOf('معامل') >= 0 ||
+    if (k === 'اسم التشوين' || k === 'العملة' || k.indexOf('نقل') >= 0 || k.indexOf('معامل') >= 0 || k.indexOf('لودر') >= 0 ||
         k.indexOf('المخزون') >= 0 || k.indexOf('الناقل') >= 0 || k.indexOf('التكلفة') >= 0) {
       h += '<label>' + esc(k) + '</label><input id="set-' + i + '" data-key="' + esc(k) + '" value="' + esc(st[k]) + '">';
     }
